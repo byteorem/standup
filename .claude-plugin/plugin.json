@@ -1,0 +1,6 @@
+{
+  "name": "standup",
+  "version": "0.1.0",
+  "description": "Creates a personal task hub: a folder where Claude Code keeps your tasks, what each is waiting on, and the email threads, tickets, and repo work they are tied to.",
+  "keywords": ["tasks", "beads", "email", "jira"]
+}
