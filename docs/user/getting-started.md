@@ -23,7 +23,7 @@ Setup ends by listing anything you need to fix. If it couldn't record how to rea
 In an empty folder, setup offers once to bring in tasks you already have. It shows a proposal and creates only what you pick.
 
 - **From a place you kept tasks before.** Setup reads it without changing it. Something that was stuck comes over as a task and a wait.
-- **From your repos.** Setup groups each repo's open tasks by the outcome they serve. Each group you pick becomes a task in the hub, with a wait for each repo task. The repo tasks are not changed.
+- **From your repos.** If a repo has its own Beads store, setup lists its open tasks and where each would go. After one yes it backs up every store, moves them, and closes the ones in the repo with a pointer to the hub. The repo's store stays until you remove it.
 
 ## Move an existing Beads store over
 
@@ -33,7 +33,7 @@ If you already keep tasks in a folder with a Beads store, install the plugin for
 - **Open tasks.** Setup rewrites them one piece of work at a time. Something that was stuck becomes a task and a wait, and ticket numbers and email threads become references. Closed tasks and task IDs stay as they are.
 - **Old skills, scripts, and instructions.** Setup deletes the ones Standup replaces after you approve each, and shows which lines of your old `CLAUDE.md` it would keep as conventions.
 - **Remotes.** Standup doesn't add a remote or push. Setup asks whether to unlink a git or Dolt remote the folder already has. You can keep it, and unlinking deletes nothing on the remote.
-- **Channels and repos.** Setup connects them as in a new hub, and offers to bring in open tasks from your repos.
+- **Channels and repos.** Setup connects them as in a new hub, and offers to move in open tasks from your repos.
 
 Approved changes stay applied. If you stop before setup finishes, run it again to re-enter the migration.
 
@@ -44,20 +44,30 @@ The hub's `CLAUDE.md` is yours, and the agent reads it in every session. Keep it
 ```markdown
 ## Conventions
 
-- Use Sonnet for email scans.
 - Anything from my manager is high priority.
 - Keep ticket updates to two or three sentences.
 ```
 
 Each channel file has a section for [your own notes](channels.md#your-notes). For a routine you repeat, such as a weekly review, add a skill of your own to the hub's `.claude/skills/` folder.
 
-A convention overrides Standup's guidance, with one exception. Direct requests take effect immediately. Suggestions still need approval, channel writes still require your request and your tasks stay local.
+Two more sections help a lot. "Who handles what" tells a scan what is yours, and "Update examples" shows how you write.
+
+A convention overrides Standup's guidance, with one exception. Your tasks stay on this machine, and Standup writes to nothing outside the hub.
 
 ## Update the hub
 
 Update the plugin, and every hub uses the new version from its next session. Your tasks, `CLAUDE.md`, and channel files are never changed by an update.
 
-For v2, existing scan times and channel preferences carry over. Run `/standup:add-channel` if an older connection needs a fresh check. Earlier versions may have set Claude Code to ask before channel writes. Those rules remain until you change them. For fewer prompts during scans, consider allowing specific read tools for message search, thread lookup and ticket reads. Keep control of write tools separately.
+### From version 2
+
+Open a session in the hub and run `/standup:setup` once. It goes through these with you:
+
+- **What a scan may read.** Each channel gets a list you approve. Until then, a scan skips that channel.
+- **Tasks in your repos.** Work used to have a task in the hub and another in the repo. Now there is one, in the hub, and setup offers to move the open ones over in one step.
+- **Agents.** Setup offers the small skill that lets sessions in your repos report on tasks.
+- **The dashboard.** An overview page in your browser replaces the Obsidian dashboard. Your vault stays until you delete it.
+
+Tasks, waits, conventions and scan times carry over. `/standup:repo` is gone. Ask what your agents are doing instead.
 
 A hub made with Standup 0.1 has its own copies of Standup's files. The agent tells you to run `/standup:setup` there once, which removes them.
 

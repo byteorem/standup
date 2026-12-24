@@ -1,7 +1,7 @@
 # /// script
 # requires-python = ">=3.9"
 # ///
-"""Read a Standup hub and keep its per-channel scan checkpoints."""
+"""Read a Standup hub and settle what its scans found."""
 
 import argparse
 import json
@@ -15,7 +15,8 @@ from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-MAX_SCAN_AGE = timedelta(hours=6)
+sys.dont_write_bytecode = True  # The plugin's folder is not ours to fill.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 
 def instant(value):
@@ -50,29 +51,13 @@ def write_times(path, data):
     Path(tmp.name).replace(path)
 
 
-def scan(state, action, channel=None):
-    saved_path = state / "last-scan.json"
-    started_path = state / "scan-started.json"
-    saved = read_times(saved_path)
-    if action == "show":
-        return saved
-    if not channel.replace("-", "").replace("_", "").isalnum():
-        raise ValueError("Use the channel file name without .md")
-    started = read_times(started_path)
-    now = datetime.now(timezone.utc)
-    if action == "begin":
-        started[channel] = utc(now)
-        write_times(started_path, started)
-        return {"channel": channel, "since": saved.get(channel), "started": started[channel]}
+def saved_scans(hub):
+    """When each channel was last read completely."""
+    return read_times(hub / ".standup" / "last-scan.json")
 
-    if channel not in started:
-        raise ValueError(f"No scan begun for {channel}")
-    if not timedelta(0) <= now - instant(started[channel]) <= MAX_SCAN_AGE:
-        raise ValueError(f"Stale or future scan start for {channel}. Begin and read again.")
-    saved[channel] = started.pop(channel)
-    write_times(saved_path, saved)
-    write_times(started_path, started)
-    return {"channel": channel, "saved": saved[channel]}
+
+def save_scans(hub, times):
+    write_times(hub / ".standup" / "last-scan.json", {**saved_scans(hub), **times})
 
 
 def run(hub, name, *args, timeout=None, env=None):
@@ -94,13 +79,6 @@ def run(hub, name, *args, timeout=None, env=None):
 
 def bd(hub, *args, **options):
     result = run(hub, "bd", *args, "--json", **options)
-    # bd 1.4.0 lists all blocked beads and rejects --limit.
-    if (
-        result.returncode
-        and args == ("blocked", "--limit", "0")
-        and "unknown flag: --limit" in result.stderr
-    ):
-        return bd(hub, "blocked", **options)
     name = "bd " + " ".join(args)
     if result.returncode:
         raise ValueError(f"{name} failed: {result.stderr.strip() or result.stdout.strip()}")
@@ -126,7 +104,10 @@ def strings(row, key):
 
 def issues(hub, command, *extra):
     result = {}
-    for row in bd(hub, command, *extra, "--limit", "0"):
+    # Comments come with the list, because one process for each bead is slow.
+    # `bd blocked` has no limit to lift.
+    flags = {"list": ("--include-comments", "--limit", "0"), "blocked": ()}
+    for row in bd(hub, command, *extra, *flags.get(command, ("--limit", "0"))):
         for key in ("id", "title", "status"):
             if not isinstance(row.get(key), str) or not row[key]:
                 raise ValueError(f"bd {command} returned an invalid {key}")
@@ -164,6 +145,59 @@ def summary(row):
     return item
 
 
+ENTRY = re.compile(
+    r"(?:News at (?P<at>\S+?):?"
+    r"|(?P<state>State):"
+    r"|Agent (?P<agent>started|ready|stuck|done) \((?P<session>[^)\s]+)\):"
+    r"|Update sent to (?P<place>[^:\n]+):"
+    r"|(?P<earlier>Earlier text):"
+    r"|(?P<retracted>Retracted):?)\s+(?P<text>.*)",
+    re.DOTALL,
+)
+FINDING = re.compile(r"\s*\[(f\d+(?:\.\d+)?)\]\s*$")
+
+
+def entries(row):
+    """A bead's comments by kind, oldest first, without news the user undid."""
+    result = []
+    undone = set()
+    for comment in row.get("comments") or []:
+        text = (comment.get("text") or "").strip()
+        tag = FINDING.search(text)
+        entry = {"kind": "note", "created_at": utc(instant(comment["created_at"])),
+                 "text": FINDING.sub("", text)}
+        match = ENTRY.fullmatch(text)
+        if match:
+            found = match.groupdict()
+            entry["text"] = FINDING.sub("", found["text"]).strip()
+            if found["retracted"]:
+                if tag:
+                    undone.add(tag[1])
+                continue
+            if found["at"]:
+                try:
+                    entry.update(kind="news", at=utc(instant(found["at"])))
+                except ValueError:
+                    entry["text"] = text
+            elif found["state"]:
+                entry["kind"] = "state"
+            elif found["earlier"]:
+                entry["kind"] = "earlier"
+            elif found["agent"]:
+                entry.update(kind="agent", report=found["agent"], session=found["session"])
+            else:
+                entry.update(kind="update", place=found["place"].strip())
+        if tag:
+            entry["finding"] = tag[1]
+        result.append(entry)
+    result.sort(key=lambda e: e["created_at"])
+    return [e for e in result if e.get("finding") not in undone]
+
+
+def last(items, kind):
+    return next((e for e in reversed(items) if e["kind"] == kind), None)
+
+
 def ref_item(key, rows):
     return {"id": key, "title": rows[key]["title"]} if key in rows else {"id": key, "title": key}
 
@@ -172,9 +206,8 @@ def wait_summary(hub, row, dependents, rows, today):
     created = instant(row["created_at"])
     activity = instant(row["updated_at"])
     # A comment need not change updated_at.
-    if row.get("comment_count", 0):
-        for comment in bd(hub, "comments", row["id"]):
-            activity = max(activity, instant(comment["created_at"]))
+    for entry in entries(row):
+        activity = max(activity, instant(entry["created_at"]))
     due = instant(row["due_at"]).astimezone().date() if row.get("due_at") else None
     return dict(
         summary(row),
@@ -216,6 +249,43 @@ def direct_deferral(row, now):
     return row["status"] == "deferred", row["status"] == "deferred"
 
 
+# A scan shows the lead this much of a task's description, and as much of its notes.
+TEXT_LIMIT = 1200
+
+
+def shorten(hub, target, description=None, notes=None):
+    """Replace a task's description or notes, after saving the old text in its history."""
+    if description is None and notes is None:
+        raise ValueError("Give the new --description, --notes or both")
+    if description is not None and not description.strip():
+        raise ValueError("The description can't be empty")
+    rows = issues(hub, "list")
+    key = resolve(rows, target)
+    new = {name: text for name, text in (("description", description), ("notes", notes)) if text is not None}
+    old = {name: rows[key][name] for name in new if (rows[key].get(name) or "").strip()}
+    with tempfile.TemporaryDirectory(prefix="standup-") as folder:
+        # Through a file, because a long text does not fit on a Windows command line.
+        def give(name, text):
+            path = Path(folder) / name
+            path.write_text(text, encoding="utf-8", newline="\n")
+            return str(path)
+
+        def change(*args):
+            done = run(hub, "bd", *args)
+            if done.returncode:
+                raise ValueError(f"bd {args[0]} failed: {done.stderr.strip() or done.stdout.strip()}")
+
+        if old:
+            saved = "\n\n".join(f"{name.capitalize()}:\n{text}" for name, text in old.items())
+            change("comments", "add", key, "-f", give("old", f"Earlier text: {saved}"))
+        if description is not None:
+            change("update", key, "--body-file", give("description", description))
+        if notes is not None:
+            change("update", key, *(["--notes", notes, "--force"] if notes.strip() else ["--clear-notes"]))
+    return {"id": key, "title": rows[key]["title"], "saved": sorted(old),
+            "characters": {name: [len(old.get(name, "")), len(text)] for name, text in new.items()}}
+
+
 def check(hub):
     rows = issues(hub, "list")
     blocked = issues(hub, "blocked")
@@ -236,6 +306,7 @@ def check(hub):
     deferred_waits = []
     wait_on_wait = []
     unreferenced_replies = []
+    long_texts = []
     ref_owners = defaultdict(list)
 
     for key, row in rows.items():
@@ -243,6 +314,9 @@ def check(hub):
         item = summary(row)
         for ref in item["refs"]:
             ref_owners[ref].append(key)
+        characters = sum(len(row.get(field) or "") for field in ("description", "notes"))
+        if characters > TEXT_LIMIT:
+            long_texts.append(dict(ref_item(key, rows), characters=characters))
 
         if key in wait_ids:
             live_task_dependents = [d for d in dependents[key] if d not in wait_ids]
@@ -278,8 +352,77 @@ def check(hub):
         "wait_on_wait": wait_on_wait,
         "duplicate_references": duplicate_references,
         "unreferenced_replies": unreferenced_replies,
+        "long_texts": long_texts,
         "warnings": remote_warnings(hub),
     }
+
+
+STARTING = timedelta(minutes=10)
+
+
+def agent_state(row, sessions):
+    """What the agent on a task needs, from its reports and the session list.
+
+    `sessions` maps a session ID to its row in `claude agents --json`, or is None when unknown.
+    """
+    log = entries(row)
+    mine = [e for e in log if e["kind"] == "agent"]
+    if not mine:
+        return None
+    latest = mine[-1]
+    session = (sessions or {}).get(latest["session"])
+    result = {"session": latest["session"], "since": latest["created_at"]}
+    where = next((e for e in reversed(mine) if e["report"] == "started"), None)
+    if where:
+        result["folder"] = where["text"]
+    state = (session or {}).get("state")
+    answer = last(log, "state")
+    answered = answer is not None and answer["created_at"] >= latest["created_at"]
+    if session and (session.get("waitingFor") or state in ("blocked", "waiting")):
+        return dict(result, state="asking", text=str(session.get("waitingFor") or "an answer"))
+    if state in ("working", "busy"):
+        return dict(result, state="working")
+    if answered:
+        return None
+    if latest["report"] != "started":
+        return dict(result, state=latest["report"], text=latest["text"])
+    if latest["session"].startswith("starting-"):
+        # The hub could not learn the ID of a session it started. It links itself once it is running.
+        age = datetime.now(timezone.utc) - instant(latest["created_at"])
+        return dict(result, state="working" if age < STARTING else "silent")
+    if session and state not in ("done", "completed", "failed", "stopped", "cancelled", "error"):
+        return dict(result, state="open")
+    return None if sessions is None else dict(result, state="silent")
+
+
+def agent_states(hub, rows):
+    linked = [k for k, r in rows.items() if any(e["kind"] == "agent" for e in entries(r))]
+    if not linked:
+        return {}, []
+    warnings = []
+    try:
+        sessions = claude_sessions(hub)
+    except (OSError, ValueError, TypeError, subprocess.TimeoutExpired) as exc:
+        sessions = None
+        warnings.append(f"Could not list agent sessions: {brief(exc)}")
+    found = {key: agent_state(rows[key], sessions) for key in linked}
+    return {k: v for k, v in found.items() if v}, warnings
+
+
+def open_findings(hub):
+    path = hub / ".standup" / "findings.json"
+    if not path.exists():
+        return 0
+    return sum(item["state"] == "open" for item in json.loads(path.read_text(encoding="utf-8"))["items"])
+
+
+def quiet_days(row, today):
+    seen = [instant(row["updated_at"])] + [instant(e["created_at"]) for e in entries(row)]
+    return (today - max(seen).astimezone().date()).days
+
+
+def overdue(item, today):
+    return bool(item.get("due_at")) and instant(item["due_at"]).astimezone().date() < today
 
 
 def status(hub, include_deferred):
@@ -306,6 +449,7 @@ def status(hub, include_deferred):
             cur = rows[cur].get("parent")
         return False
 
+    agents, agent_warnings = agent_states(hub, rows)
     waits = {
         key: wait_summary(hub, row, dependents[key], rows, today)
         for key, row in rows.items()
@@ -318,8 +462,11 @@ def status(hub, include_deferred):
         "stuck": [],
         "actionable": [],
         "orphaned_waits": [w for w in waits.values() if not w["blocks"]],
+        "watching": [],
+        "backlog": [],
         "deferred_count": 0,
-        "warnings": remote_warnings(hub),
+        "review_count": open_findings(hub),
+        "warnings": remote_warnings(hub) + agent_warnings,
     }
     if include_deferred:
         result["deferred"] = []
@@ -334,11 +481,22 @@ def status(hub, include_deferred):
             item["subtasks"] = visible_children
         item["waits"] = [waits[b] for b in blockers[key] if b in waits]
         item["blocked_by"] = [ref_item(b, rows) for b in blockers[key] if b not in waits]
-        reply = "reply" in strings(row, "labels")
-        if is_deferred(key):
+        labels = strings(row, "labels")
+        reply = "reply" in labels
+        item["quiet_days"] = quiet_days(row, today)
+        item["overdue"] = overdue(row, today)
+        if (row.get("metadata") or {}).get("repo"):
+            item["repo"] = row["metadata"]["repo"]
+        if key in agents:
+            item["agent"] = agents[key]
+        if "backlog" in labels:
+            result["backlog"].append(item)
+        elif is_deferred(key):
             result["deferred_count"] += 1
             if include_deferred:
                 result["deferred"].append(dict(item, reply=reply))
+        elif "watch" in labels:
+            result["watching"].append(item)
         elif reply:
             result["replies"].append(item)
         elif blockers[key] or key in blocked or row["status"] == "blocked":
@@ -356,45 +514,53 @@ def status(hub, include_deferred):
     return result
 
 
-def show(hub, target):
+def resolve(rows, target):
     query = target.strip()
     if not query:
         raise ValueError("Provide a task ID or title to inspect.")
+    if query in rows:
+        return query
+    lower = query.lower()
+    exact_ci = [k for k in rows if k.lower() == lower]
+    if len(exact_ci) == 1:
+        return exact_ci[0]
+    # A whole title names its task, even a closed one, before part of another does.
+    whole = [k for k in rows if rows[k]["title"].lower() == lower]
+    whole = [k for k in whole if rows[k]["status"] != "closed"] or whole
+    if len(whole) == 1:
+        return whole[0]
 
-    rows = issues(hub, "list", "--all")
-    blocked = issues(hub, "blocked")
+    def title_matches(pool):
+        return [k for k in pool if lower in rows[k]["title"].lower()]
+
+    open_tasks = [
+        k
+        for k, r in rows.items()
+        if r["status"] != "closed" and "wait" not in strings(r, "labels")
+    ]
+    open_all = [k for k, r in rows.items() if r["status"] != "closed"]
+    for pool in (open_tasks, open_all, list(rows)):
+        matches = title_matches(pool)
+        if len(matches) == 1:
+            return matches[0]
+        if len(matches) > 1:
+            choices = ", ".join(
+                f"{k} ({rows[k]['title']}, {rows[k]['status']})" for k in matches[:10]
+            )
+            raise ValueError(f"Multiple tasks match {target!r}: {choices}. Pass an ID.")
+    raise ValueError(f"No task matches {target!r}. Run status to see open tasks.")
+
+
+def show(hub, target, snapshot=None):
+    """One task with its steps, waits and history.
+
+    A snapshot gives the rows, the blocked ones and the agent states when many are shown at once.
+    """
+    rows, blocked, agents = snapshot or (issues(hub, "list", "--all"), issues(hub, "blocked"), None)
     now = datetime.now(timezone.utc)
     today = now.astimezone().date()
 
-    def resolve_target():
-        if query in rows:
-            return query
-        lower = query.lower()
-        exact_ci = [k for k in rows if k.lower() == lower]
-        if len(exact_ci) == 1:
-            return exact_ci[0]
-
-        def title_matches(pool):
-            return [k for k in pool if lower in rows[k]["title"].lower()]
-
-        open_tasks = [
-            k
-            for k, r in rows.items()
-            if r["status"] != "closed" and "wait" not in strings(r, "labels")
-        ]
-        open_all = [k for k, r in rows.items() if r["status"] != "closed"]
-        for pool in (open_tasks, open_all, list(rows)):
-            matches = title_matches(pool)
-            if len(matches) == 1:
-                return matches[0]
-            if len(matches) > 1:
-                choices = ", ".join(
-                    f"{k} ({rows[k]['title']}, {rows[k]['status']})" for k in matches[:10]
-                )
-                raise ValueError(f"Multiple tasks match {target!r}: {choices}. Pass an ID.")
-        raise ValueError(f"No task matches {target!r}. Run status to see open tasks.")
-
-    root_id = resolve_target()
+    root_id = resolve(rows, target)
 
     direct_blockers = defaultdict(list)
     direct_dependents = defaultdict(list)
@@ -428,23 +594,6 @@ def show(hub, target):
             cur = rows[cur].get("parent")
         return False
 
-    comment_cache = {}
-
-    def bead_comments(key):
-        if key not in comment_cache:
-            row = rows[key]
-            if row.get("comment_count", 0):
-                comment_cache[key] = [
-                    {
-                        "created_at": utc(instant(c["created_at"])),
-                        "text": c.get("text", ""),
-                    }
-                    for c in bd(hub, "comments", key)
-                ]
-            else:
-                comment_cache[key] = []
-        return comment_cache[key]
-
     def link_item(key):
         if key in rows:
             return {"id": key, "title": rows[key]["title"], "status": rows[key]["status"]}
@@ -461,7 +610,7 @@ def show(hub, target):
             if row.get(field):
                 item[field] = row[field]
         item["blocks"] = [link_item(dep_id) for dep_id in direct_dependents[key]]
-        comments = bead_comments(key)
+        comments = entries(row)
         if comments:
             item["comments"] = comments
         if row["status"] != "closed":
@@ -490,10 +639,9 @@ def show(hub, target):
     }
 
     def build_node(key, visited):
-        visited.add(key)
         row = rows[key]
         labels = strings(row, "labels")
-        node = summary(row)
+        node = visited[key] = summary(row)
         for field in ("description", "notes", "closed_at", "close_reason"):
             if row.get(field):
                 node[field] = row[field]
@@ -503,9 +651,14 @@ def show(hub, target):
             node["reply"] = True
         if "wait" in labels:
             node["wait"] = True
-        comments = bead_comments(key)
+        comments = entries(row)
         if comments:
             node["comments"] = comments
+        if (row.get("metadata") or {}).get("repo"):
+            node["repo"] = row["metadata"]["repo"]
+        for label in ("watch", "backlog"):
+            if label in labels:
+                node[label] = True
 
         node_waits = []
         node_blocked_by = []
@@ -557,21 +710,28 @@ def show(hub, target):
             if b not in direct_set:
                 inherited_blockers.append(wait_detail(b) if b in wait_ids else link_item(b))
 
-    task = build_node(root_id, set())
+    nodes = {}
+    task = build_node(root_id, nodes)
+    agent_warnings = []
+    if agents is None:
+        agents, agent_warnings = agent_states(
+            hub, {k: rows[k] for k in nodes if k == root_id or rows[k]["status"] != "closed"})
+    for key, node in nodes.items():
+        if key in agents:
+            node["agent"] = agents[key]
     result = {
         "today": today.isoformat(),
         "task": task,
         "counts": counts,
-        "warnings": remote_warnings(hub),
+        "warnings": [] if snapshot else remote_warnings(hub) + agent_warnings,
     }
+    if root_id in agents:
+        result["agent"] = agents[root_id]
     if ancestors:
         result["ancestors"] = ancestors
     if inherited_blockers:
         result["inherited_blockers"] = inherited_blockers
     return result
-
-
-NEWS_RE = re.compile(r"^News at (\d{4}-\d{2}-\d{2}T[^\s:]+(?::\d{2}){1,2}(?:Z|[+-]\d{2}:\d{2}))[:\s]+(.*)$", re.DOTALL)
 
 
 def _fmt_date(value):
@@ -585,32 +745,35 @@ def _fmt_age(n):
     return "since today" if n == 0 else ("1 day" if n == 1 else f"{n} days")
 
 
-def _fmt_comment(c):
-    text = c.get("text", "").strip()
-    m = NEWS_RE.match(text)
-    if m:
-        try:
-            return f"{_fmt_date(m.group(1))}: {m.group(2).strip()}"
-        except ValueError:
-            pass
-    return f"{_fmt_date(c['created_at'])}: {text}"
+def _fmt_entry(entry):
+    day = _fmt_date(entry.get("at") or entry["created_at"])
+    text = entry["text"]
+    if entry["kind"] == "agent":
+        text = f"Agent started in {text}" if entry["report"] == "started" else f"Agent {entry['report']}: {text}"
+    elif entry["kind"] == "update":
+        text = f"Update sent to {entry['place']}: {text}"
+    elif entry["kind"] == "earlier":
+        text = f"Earlier text, {len(text):,} characters"
+    return f"{day}: {text}"
 
 
 def _strip_waiting(title):
     return title[11:] if title.lower().startswith("waiting on ") else title
 
 
-def _fmt_wait_inline(w, show_ids=False):
-    label = f"`{w['id']}` {w['title']}" if show_ids else w["title"]
-    meta = []
-    if w["age_days"] > 0:
-        meta.append(_fmt_age(w["age_days"]))
-    if w.get("due_at"):
-        due = _fmt_date(w["due_at"])
-        meta.append(f"overdue, expected {due}" if w.get("overdue") else f"expected {due}")
-    elif w["age_days"] == 0:
-        meta.append("since today")
-    return f"{label} ({', '.join(meta)})" if meta else label
+def _quoted(items):
+    """Task titles inside a sentence. Without the quotes, "holds up Open the firewall" reads like a mistake."""
+    return ", ".join(f"\u201c{i['title']}\u201d" for i in items)
+
+
+def _fmt_wait_inline(wait, lead=""):
+    """Who or what is awaited and for how long, without the words "waiting on"."""
+    age = _fmt_age(wait["age_days"])
+    bits = [_strip_waiting(wait["title"]), lead + (age if age.startswith("since") else f"for {age}")]
+    if wait.get("due_at"):
+        due = _fmt_date(wait["due_at"])
+        bits.append(f"overdue since {due}" if wait.get("overdue") else f"expected {due}")
+    return ", ".join(bits)
 
 
 def _fmt_task_line(item, show_ids=False, suffix=None):
@@ -629,221 +792,322 @@ def _fmt_task_line(item, show_ids=False, suffix=None):
     return f"- {title} — {', '.join(bits)}" if bits else f"- {title}"
 
 
+STALE_DAYS = 14
+SOON_DAYS = 3
+AGENT_NEEDS = {
+    "asking": "its agent is waiting for {text}",
+    "ready": "ready for you to review: {text}",
+    "stuck": "its agent is stuck: {text}",
+    "done": "its agent says it is done: {text}",
+    "silent": "its agent stopped without a report",
+}
+
+
+def overview(data):
+    """Sort a status into what needs the user, what they can do, and what they wait for."""
+    today = datetime.fromisoformat(data["today"]).date()
+    groups = {"needs_you": [], "can_work_on": [], "waiting": [], "later": [], "watching": []}
+    placed = set()
+
+    def put(group, item, *why):
+        if item["id"] in placed:
+            return
+        placed.add(item["id"])
+        details = [w for w in why if w]
+        if item.get("parent_title"):
+            details.append(f"part of \u201c{item['parent_title']}\u201d")
+        groups[group].append({"id": item["id"], "title": item["title"], "why": details,
+                              "refs": item.get("refs", []), "parent": item.get("parent")})
+
+    def rank(item):
+        return (item.get("priority", 2), item.get("due_at") or "9999", item.get("created_at", ""))
+
+    def soon_first(item):
+        due = instant(item["due_at"]).astimezone().date() if item.get("due_at") else None
+        if due and (due - today).days <= SOON_DAYS:
+            return (0, due.isoformat(), *rank(item))
+        return (1, "", *rank(item))
+
+    tasks = [t for g in ("replies", "actionable", "stuck", "parents", "watching", "other") for t in data.get(g, [])]
+    tasks.sort(key=rank)
+    for item in tasks:
+        agent = item.get("agent") or {}
+        if agent.get("state") in AGENT_NEEDS:
+            put("needs_you", item, AGENT_NEEDS[agent["state"]].format(text=brief(agent.get("text", ""))))
+        elif item.get("overdue"):
+            put("needs_you", item, f"overdue, due {_fmt_date(item['due_at'])}")
+    for item in sorted(data["replies"], key=rank):
+        put("needs_you", item, "someone is waiting for your reply")
+    for wait in data["overdue_waits"]:
+        blocked = _quoted(wait.get("blocks", []))
+        groups["needs_you"].append({
+            "id": wait["id"], "title": f"Chase {_strip_waiting(wait['title'])}", "refs": wait.get("refs", []),
+            "why": [f"it was expected {_fmt_date(wait['due_at'])}" + (f" and is holding up {blocked}" if blocked else "")],
+            "parent": None})
+    for item in sorted(data["actionable"] + data.get("other", []), key=soon_first):
+        working = (item.get("agent") or {}).get("state") == "working"
+        put("can_work_on", item,
+            "an agent is working on it" if working else "in progress" if item["status"] == "in_progress" else None,
+            f"due {_fmt_date(item['due_at'])}" if item.get("due_at") else None, item.get("repo"))
+    stuck = {item["id"] for item in data["stuck"]}
+    for item in sorted(data["stuck"], key=rank):
+        if item.get("waits") and all(w["overdue"] for w in item["waits"]):
+            continue  # Each wait is already under "Needs you", with what it holds up.
+        elif item.get("waits"):
+            put("waiting", item, *(_fmt_wait_inline(w, "waiting ") for w in item["waits"]))
+        elif item.get("blocked_by") and all(
+            b["id"] == item.get("parent") and b["id"] in stuck for b in item["blocked_by"]
+        ):
+            continue  # The parent's own line already says what holds this up.
+        else:
+            after = _quoted(item.get("blocked_by", []))
+            put("later", item, f"after {after}" if after else "blocked")
+    for wait in data.get("orphaned_waits", []):
+        groups["waiting"].append({"id": wait["id"], "title": wait["title"], "refs": wait.get("refs", []),
+                                  "why": ["holds up nothing open"], "parent": None})
+    for item in data.get("watching", []):
+        days = item.get("quiet_days", 0)
+        put("watching", item, f"nothing new for {_fmt_age(days)}" if days else None)
+    waits = {w["id"]: w for i in data["stuck"] + data["replies"] for w in i.get("waits", [])}
+    groups["stale"] = [
+        {"id": i["id"], "title": i["title"], "quiet_days": i["quiet_days"]}
+        for i in [*tasks, *waits.values()]
+        if i.get("quiet_days", 0) >= STALE_DAYS
+    ]
+    groups["today"] = today.isoformat()
+    return groups
+
+
+HEADINGS = (("needs_you", "Needs you"), ("can_work_on", "Can work on"), ("waiting", "Waiting on others"),
+            ("later", "Later steps"), ("watching", "Just watching"))
+
+
 def format_status_md(data, show_ids=False):
+    groups = overview(data)
     sections = []
     if data.get("warnings"):
         sections.append("\n".join(["**Warnings**"] + [f"- {w}" for w in data["warnings"]]))
-
-    if data["replies"]:
-        lines = ["**Owed replies**"]
-        for item in data["replies"]:
-            lines.append(_fmt_task_line(item, show_ids=show_ids))
-        sections.append("\n".join(lines))
-
-    if data["overdue_waits"]:
-        lines = ["**Overdue waits**"]
-        for w in data["overdue_waits"]:
-            blocks = ", ".join(b["title"] for b in w.get("blocks", []))
-            label = f"`{w['id']}` {w['title']}" if show_ids else w["title"]
-            due = _fmt_date(w.get("due_at"))
-            meta = []
-            if w["age_days"] > 0:
-                meta.append(_fmt_age(w["age_days"]))
-            if due:
-                meta.append(f"expected {due}")
-            line = f"- {label}"
-            if meta:
-                line += f" — {', '.join(meta)}"
-            if blocks:
-                line += f" (blocks {blocks})"
-            lines.append(line)
-        sections.append("\n".join(lines))
-
-    parents_by_id = {p["id"]: p for p in data.get("parents", [])}
-
-    def render_grouped(heading, items, suffix_fn=None):
-        if not items:
-            return
+    for key, heading in HEADINGS:
+        if not groups[key]:
+            continue
         lines = [f"**{heading}**"]
-        by_parent = defaultdict(list)
-        standalone = []
-        for item in items:
-            pid = item.get("parent")
-            if pid and (pid in parents_by_id or item.get("parent_title")):
-                by_parent[pid].append(item)
-            else:
-                standalone.append(item)
-        for item in standalone:
-            lines.append(_fmt_task_line(item, show_ids=show_ids, suffix=suffix_fn(item) if suffix_fn else None))
-        for pid, group in by_parent.items():
-            parent = parents_by_id.get(pid)
-            ptitle = parent["title"] if parent else group[0].get("parent_title", pid)
-            head = f"`{pid}` **{ptitle}**" if show_ids else f"**{ptitle}**"
-            lines.append(f"- {head}")
-            for item in sorted(group, key=lambda x: x["created_at"]):
-                sub = _fmt_task_line(item, show_ids=show_ids, suffix=suffix_fn(item) if suffix_fn else None)
-                lines.append(f"  {sub}")
+        for item in groups[key]:
+            title = f"`{item['id']}` {item['title']}" if show_ids else item["title"]
+            why = item["why"] + ([", ".join(f"`{r}`" for r in item["refs"])] if show_ids and item["refs"] else [])
+            lines.append(f"- {title}" + (f" — {' · '.join(why)}" if why else ""))
         sections.append("\n".join(lines))
-
-    render_grouped("Actionable", data["actionable"])
-
-    def stuck_reason(item):
-        reasons = [_fmt_wait_inline(w, show_ids=show_ids) for w in item.get("waits", [])]
-        for b in item.get("blocked_by", []):
-            reasons.append(f"waiting on {b['title']}")
-        return "; ".join(reasons) if reasons else "blocked"
-
-    render_grouped("Stuck", data["stuck"], suffix_fn=stuck_reason)
-
-    if data.get("orphaned_waits"):
-        lines = ["**Orphaned waits**"]
-        for w in data["orphaned_waits"]:
-            lines.append(f"- {_fmt_wait_inline(w, show_ids=show_ids)}")
-        sections.append("\n".join(lines))
-
-    if data.get("deferred"):
-        lines = ["**Deferred**"]
-        for item in data["deferred"]:
-            until = _fmt_date(item.get("defer_until"))
-            suffix = f"until {until}" if until else "deferred"
-            lines.append(_fmt_task_line(item, show_ids=show_ids, suffix=suffix))
-        sections.append("\n".join(lines))
-
+    for key, heading in (("deferred", "Deferred"),):
+        if data.get(key):
+            lines = [f"**{heading}**"]
+            for item in data[key]:
+                until = _fmt_date(item.get("defer_until"))
+                lines.append(_fmt_task_line(item, show_ids=show_ids, suffix=f"until {until}" if until else "deferred"))
+            sections.append("\n".join(lines))
+    tail = []
+    if data.get("review_count"):
+        tail.append(f"{_count(data['review_count'], 'thing')} from the last scan to look at.")
+    if groups["stale"]:
+        tail.append(f"{_count(len(groups['stale']), 'item')} with no movement for {STALE_DAYS} days or more.")
     if not sections:
-        return "Nothing open in the hub."
+        hidden = data.get("deferred_count", 0)
+        text = f"Nothing to do right now. {_count(hidden, 'deferred task')} hidden." if hidden else "Nothing open in the hub."
+        return "\n\n".join([text, *tail])
+    if tail:
+        sections.append("\n".join(tail))
     return "\n\n".join(sections)
+
+
+def format_backlog_md(data, show_ids=False):
+    if not data["backlog"]:
+        return "The backlog is empty."
+    by_repo = defaultdict(list)
+    for item in data["backlog"]:
+        by_repo[item.get("repo") or "No repo"].append(item)
+    return "\n\n".join(
+        "\n".join([f"**{repo}**"] + [_fmt_task_line(i, show_ids=show_ids) for i in items])
+        for repo, items in sorted(by_repo.items())
+    )
+
+
+def _count(n, noun):
+    return f"{n} {noun}" + ("" if n == 1 else "s")
+
+
+HISTORY_SHOWN = 8
+
+
+def _open(items):
+    return [i for i in items if i["status"] != "closed"]
+
+
+def _tree_lines(nodes, show_ids, depth=0):
+    lines = []
+    pad = "    " * depth
+    for node in nodes:
+        waits, after = _open(node.get("waits", [])), _open(node.get("blocked_by", []))
+        done = node["status"] == "closed"
+        mark = "✓" if done else "…" if waits else "●" if node["status"] == "in_progress" else "○"
+        lines.append(f"{pad}{mark} " + (f"{node['id']} " if show_ids else "") + node["title"])
+        notes = []
+        if done:
+            notes += [node["close_reason"]] if node.get("close_reason") else []
+        else:
+            notes += [f"waiting on {_fmt_wait_inline(w)}" for w in waits]
+            notes += ["after " + ", ".join(b["title"] for b in after)] if after else []
+            if node.get("deferred"):
+                until = _fmt_date(node.get("defer_until"))
+                notes.append(f"deferred until {until}" if until else "deferred")
+            if node.get("due_at"):
+                notes.append(f"due {_fmt_date(node['due_at'])}")
+        lines += [f"{pad}    {brief(note)}" for note in notes]
+        lines += _tree_lines(node.get("subtasks", []), show_ids, depth + 1)
+    return lines
+
+
+AGENT_NEXT = {
+    "ready": "review the agent's work on {title}",
+    "done": "review the agent's work on {title}",
+    "asking": "help the agent on {title}",
+    "stuck": "help the agent on {title}",
+    "silent": "check on the agent on {title}",
+}
+
+
+def next_step(data):
+    """What the user can do next, or what everything is waiting for. None when that is only the task itself."""
+    root = data["task"]
+    waiting, working = [], []
+
+    def agent_needs(node):
+        text = AGENT_NEXT.get((node.get("agent") or {}).get("state"))
+        return text and text.format(title=_quoted([node]))
+
+    def find(node):
+        if node["status"] == "closed" or node.get("deferred"):
+            return None
+        if node.get("wait"):
+            waiting.append(_strip_waiting(node["title"]))
+            return None
+        if agent_needs(node):
+            return agent_needs(node)
+        waits, after = _open(node.get("waits", [])), _open(node.get("blocked_by", []))
+        waiting.extend(_strip_waiting(w["title"]) for w in waits)
+        if waits or after:
+            return None
+        children = _open(node.get("subtasks", []))
+        if children:
+            return next((step for step in map(find, children) if step), None)
+        if node is root:
+            return None
+        if (node.get("agent") or {}).get("state") == "working":
+            working.append(node)
+            return None
+        return node["title"]
+
+    if root["status"] == "closed" or root.get("wait"):
+        return None
+    if data.get("inherited_blockers") and not agent_needs(root):
+        return "nothing until " + ", ".join(_strip_waiting(b["title"]) for b in data["inherited_blockers"])
+    step = find(root)
+    if step:
+        return step
+    if waiting:
+        return "nothing until you hear from " + ", ".join(dict.fromkeys(waiting))
+    return f"nothing until the agent finishes {_quoted(working)}" if working else None
 
 
 def format_show_md(data, show_ids=False):
-    task = data["task"]
-    counts = data["counts"]
+    task, counts = data["task"], data["counts"]
     sections = []
-
     if data.get("warnings"):
         sections.append("\n".join(["**Warnings**"] + [f"- {w}" for w in data["warnings"]]))
 
-    title = f"`{task['id']}` {task['title']}" if show_ids else task["title"]
-    header_bits = [task["status"].replace("_", " ").capitalize()]
-    if task.get("due_at"):
-        header_bits.append(f"due {_fmt_date(task['due_at'])}")
-    total_sub = counts["open_subtasks"] + counts["deferred_subtasks"] + counts["closed_subtasks"]
-    if total_sub:
-        header_bits.append(f"{counts['closed_subtasks']} of {total_sub} subtasks done")
-    if counts["overdue_waits"]:
-        header_bits.append(f"{counts['overdue_waits']} overdue wait" + ("s" if counts["overdue_waits"] != 1 else ""))
-    elif counts["open_waits"]:
-        header_bits.append(f"{counts['open_waits']} open wait" + ("s" if counts["open_waits"] != 1 else ""))
-
-    head_lines = []
+    head = []
     if data.get("ancestors"):
-        crumb = " › ".join(a["title"] for a in data["ancestors"])
-        head_lines.append(f"*{crumb}*")
-    head_lines.append(f"### {title}")
-    head_lines.append(" · ".join(header_bits))
-    if task.get("close_reason"):
-        head_lines.append(f"Closed: {task['close_reason']}")
-    if task.get("description"):
-        head_lines.append(task["description"])
-    if task.get("notes"):
-        head_lines.append(task["notes"])
+        head.append(f"*{' › '.join(a['title'] for a in data['ancestors'])}*")
+    head.append(f"### `{task['id']}` {task['title']}" if show_ids else f"### {task['title']}")
+    bits = [task["status"].replace("_", " ").capitalize()]
+    if task.get("due_at"):
+        bits.append(f"due {_fmt_date(task['due_at'])}")
+    total = counts["open_subtasks"] + counts["deferred_subtasks"] + counts["closed_subtasks"]
+    if total:
+        bits.append(f"{counts['closed_subtasks']} of {total} subtasks done")
+    if counts["open_waits"]:
+        late = f", {counts['overdue_waits']} overdue" if counts["overdue_waits"] else ""
+        bits.append(_count(counts["open_waits"], "open wait") + late)
+    if task.get("repo"):
+        bits.append(f"repo {task['repo']}")
     if show_ids and task.get("refs"):
-        head_lines.append("Refs: " + ", ".join(f"`{r}`" for r in task["refs"]))
-    for c in task.get("comments", []):
-        head_lines.append(_fmt_comment(c))
-    sections.append("\n".join(head_lines))
+        bits.append(", ".join(f"`{r}`" for r in task["refs"]))
+    head.append(" · ".join(bits))
+    sections.append("\n".join(head))
+    for text in (task.get("description"), task.get("notes")):
+        if text:
+            sections.append(text)
+    if task.get("close_reason"):
+        sections.append(f"Closed: {task['close_reason']}")
 
-    def render_tree(nodes, depth=0):
-        out = []
-        indent = "  " * depth
-        for n in nodes:
-            box = "[x]" if n["status"] == "closed" else "[ ]"
-            ntitle = f"`{n['id']}` {n['title']}" if show_ids else n["title"]
-            details = []
-            if n["status"] == "closed":
-                if n.get("close_reason"):
-                    details.append(n["close_reason"])
-            elif n.get("deferred"):
-                until = _fmt_date(n.get("defer_until"))
-                details.append(f"deferred until {until}" if until else "deferred")
-            else:
-                open_blockers = [b["title"] for b in n.get("blocked_by", []) if b["status"] != "closed"]
-                open_node_waits = [w for w in n.get("waits", []) if w["status"] != "closed"]
-                if open_blockers:
-                    details.append("after " + ", ".join(open_blockers))
-                elif open_node_waits:
-                    details.append("waiting on " + ", ".join(_strip_waiting(w["title"]) for w in open_node_waits))
-                elif n["status"] == "in_progress":
-                    details.append("in progress")
-                if n.get("due_at"):
-                    details.append(f"due {_fmt_date(n['due_at'])}")
-                if n.get("notes"):
-                    details.append(n["notes"])
-            line = f"{indent}- {box} {ntitle}"
-            if details:
-                line += f" — {', '.join(details)}"
-            out.append(line)
-            if n.get("subtasks"):
-                out.extend(render_tree(n["subtasks"], depth + 1))
-        return out
+    log = task.get("comments", [])
+    state = last(log, "state")
+    if state:
+        sections.append(f"**Where it stands** ({_fmt_date(state['created_at'])})\n{state['text']}")
+    agent = data.get("agent")
+    if agent:
+        words = {"working": "An agent is working on it", "open": "An agent session is open"}
+        text = words.get(agent["state"]) or AGENT_NEEDS[agent["state"]].format(text=agent.get("text", ""))
+        sections.append(f"**Agent**\n{text[0].upper()}{text[1:]}\nSession `{agent['session']}`")
 
     if task.get("subtasks"):
-        sections.append("\n".join(["**Subtasks**", *render_tree(task["subtasks"])]))
+        sections.append("\n".join(["**Steps**", "```", *_tree_lines(task["subtasks"], show_ids), "```"]))
 
-    open_waits = []
-    resolved_waits = []
-    seen_w = set()
+    lines, seen = [], set()
 
-    def collect_waits(node):
-        for w in node.get("waits", []):
-            if w["id"] not in seen_w:
-                seen_w.add(w["id"])
-                (resolved_waits if w["status"] == "closed" else open_waits).append((w, node["title"]))
-        for sub in node.get("subtasks", []):
-            collect_waits(sub)
+    def collect(node):
+        for wait in node.get("waits", []):
+            if wait["id"] in seen:
+                continue
+            seen.add(wait["id"])
+            title = _strip_waiting(wait["title"])
+            title = f"`{wait['id']}` {title}" if show_ids else title
+            if wait["status"] == "closed":
+                lines.append(f"- Resolved: {title}" + (f" — {wait['close_reason']}" if wait.get("close_reason") else ""))
+                continue
+            meta = []
+            if wait.get("due_at"):
+                meta.append(f"{'overdue, ' if wait['overdue'] else ''}expected {_fmt_date(wait['due_at'])}")
+            meta.append(_fmt_age(wait["age_days"]))
+            if wait["quiet_days"] > 0:
+                meta.append(f"quiet {_fmt_age(wait['quiet_days'])}")
+            if node is not task:
+                meta.append(f"for {node['title']}")
+            if show_ids and wait.get("refs"):
+                meta.append(", ".join(f"`{r}`" for r in wait["refs"]))
+            lines.append(f"- {title} — {', '.join(meta)}")
+            lines.extend(f"  - {text}" for text in [wait.get("notes")] if text)
+            lines.extend(f"  - {_fmt_entry(e)}" for e in wait.get("comments", []))
+        for child in node.get("subtasks", []):
+            collect(child)
 
-    collect_waits(task)
+    collect(task)
+    lines += [f"- After {b['title']}" for b in _open(task.get("blocked_by", []))]
+    lines += [f"- Holding up {b['title']}" for b in _open(task.get("blocks", []))]
+    lines += [f"- Its parent is held up by {b['title']}" for b in data.get("inherited_blockers", [])]
+    if lines:
+        sections.append("\n".join(["**Waiting on**", *lines]))
 
-    wait_lines = []
-    for w, owner in open_waits:
-        wlabel = f"`{w['id']}` {_strip_waiting(w['title'])}" if show_ids else _strip_waiting(w["title"])
-        meta = []
-        if w.get("overdue") and w.get("due_at"):
-            meta.append(f"overdue, expected {_fmt_date(w['due_at'])}")
-        elif w.get("due_at"):
-            meta.append(f"expected {_fmt_date(w['due_at'])}")
-        if w["age_days"] > 0:
-            meta.append(_fmt_age(w["age_days"]))
-        if w["quiet_days"] > 0:
-            meta.append(f"quiet {_fmt_age(w['quiet_days'])}")
-        if owner != task["title"]:
-            meta.append(f"for {owner}")
-        if show_ids and w.get("refs"):
-            meta.append(", ".join(f"`{r}`" for r in w["refs"]))
-        line = f"- {wlabel}" + (f" — {', '.join(meta)}" if meta else "")
-        wait_lines.append(line)
-        if w.get("notes"):
-            wait_lines.append(f"  {w['notes']}")
-        for c in w.get("comments", []):
-            wait_lines.append(f"  {_fmt_comment(c)}")
-    for w, owner in resolved_waits:
-        wlabel = f"`{w['id']}` {_strip_waiting(w['title'])}" if show_ids else _strip_waiting(w["title"])
-        reason = f" — {w['close_reason']}" if w.get("close_reason") else ""
-        wait_lines.append(f"- Resolved: {wlabel}{reason}")
-    for b in task.get("blocked_by", []):
-        if b["status"] != "closed":
-            wait_lines.append(f"- Blocked by {b['title']}")
-    for b in task.get("blocks", []):
-        if b["status"] != "closed":
-            wait_lines.append(f"- Holding up {b['title']}")
-    for ib in data.get("inherited_blockers", []):
-        wait_lines.append(f"- Parent blocked by {ib['title']}")
-    if wait_lines:
-        sections.append("\n".join(["**Waiting on**", *wait_lines]))
-
+    history = [e for e in log if e is not state]
+    if history:
+        shown = history[-HISTORY_SHOWN:]
+        more = len(history) - len(shown)
+        sections.append("\n".join(["**History**"] + ([f"- {more} earlier"] if more else [])
+                                  + [f"- {_fmt_entry(e)}" for e in shown]))
+    step = next_step(data)
+    if step:
+        sections.append(f"**Next for you:** {step}")
     return "\n\n".join(sections)
 
 
-REPO_TIMEOUT = 10
+TOOL_TIMEOUT = 15
 RECHECK = "Run /standup:add-channel to re-check repos."
 
 
@@ -886,207 +1150,35 @@ def brief(value):
     return line if len(line) <= 160 else line[:159] + "…"
 
 
-def source(fetch, *args):
-    try:
-        return fetch(*args)
-    except subprocess.TimeoutExpired as exc:
-        return {"error": f"Timed out after {exc.timeout}s"}
-    except (OSError, ValueError, RuntimeError, KeyError, TypeError) as exc:
-        return {"error": brief(exc)}
-
-
-def repo_output(directory, command, *args, env=None):
-    result = run(directory, command, *args, timeout=REPO_TIMEOUT, env=env)
-    if result.returncode:
-        raise ValueError(result.stderr.strip() or f"{command} exited {result.returncode}")
-    return result.stdout
-
-
-def repo_git(path, detail):
-    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
-
-    def git(root, *args):
-        return repo_output(path, "git", "--no-optional-locks", "-C", str(root), *args, env=env)
-
-    def checkout(root):
-        if not (root / ".git").exists():
-            raise ValueError("Missing or inaccessible Git checkout")
-        lines = git(root, "status", "--porcelain=v2", "--branch", "-unormal", "-z").split("\0")
-        info = dict(line[2:].split(" ", 1) for line in lines if line.startswith("# "))
-        return {
-            "branch": info["branch.head"],
-            "head": info["branch.oid"],
-            "dirty": any(line and not line.startswith("# ") for line in lines),
-        }
-
-    if not (path / ".git").exists():
-        raise ValueError("Not a Git checkout")
-    main = checkout(path)
-    trees = []
-    listing = git(path, "worktree", "list", "--porcelain", "-z")
-    for field in listing.split("\0"):
-        if field.startswith("worktree "):
-            root = Path(field[9:]).resolve()
-            if root != path:
-                trees.append(root)
-    limit = 10 if detail else 2
-    main["worktree_count"] = len(trees)
-    main["worktrees"] = [
-        dict(path=str(root), **source(checkout, root)) for root in trees[:limit]
-    ]
-    main["commits"] = []
-    if main["head"] != "(initial)":
-        log = git(path, "log", "-5" if detail else "-1", "--format=%h %s")
-        main["commits"] = [brief(line) for line in log.splitlines()[:5 if detail else 1]]
-    # Match sessions even in checkouts beyond the display limit.
-    main["roots"] = trees
-    return main
-
-
-def repo_beads(path, hub, detail):
+def repo_store(path, hub):
+    """Give a function that runs bd on a repo's own store, never on another it might inherit."""
     store = path / ".beads"
     if not store.is_dir():
-        return {"present": False}
-    if (
-        store.resolve() != store
-        or ((hub / ".beads").exists() and store.samefile(hub / ".beads"))
-        or (store / "redirect").exists()
-    ):
-        raise ValueError("Refusing a shared or redirected Beads store")
+        return None
+    if store.resolve() != store or (store / "redirect").exists() or store.samefile(hub / ".beads"):
+        raise ValueError(f"{path} shares or redirects its Beads store")
     env = {k: v for k, v in os.environ.items() if not k.startswith(("BEADS_", "BD_"))}
     env["BEADS_DIR"] = str(store)
 
-    def read(command):
-        return bd(path, "--readonly", "--sandbox", command, "--limit", "0",
-                  env=env, timeout=REPO_TIMEOUT)
+    def call(*args):
+        return bd(path, *args, env=env, timeout=60)
 
-    opened = read("list")
-    ready = read("ready")
-    titles = {row["id"]: brief(row["title"]) for row in ready + opened}
-    return {"present": True, "open": len(opened), "ready": len(ready),
-            "titles": list(titles.values())[:5 if detail else 1]}
+    call.env = env
+    return call
 
 
 def claude_sessions(hub):
-    output = repo_output(hub, "claude", "agents", "--json", "--all")
-    sessions = []
-    for row in json_rows(output, "claude agents"):
-        kind = row.get("kind")
-        if kind not in ("interactive", "background") or not row.get("cwd"):
-            continue
-        root = Path(row["cwd"])
-        if not root.is_absolute():
-            continue
-        identity, state = ("id", "state") if kind == "background" else ("pid", "status")
-        if row.get(identity) is None:
-            continue
-        sessions.append((root.resolve(), {
-            "kind": kind, identity: row[identity], state: row.get(state) or "unknown",
-            "startedAt": int(row.get("startedAt") or 0), "sessionId": row.get("sessionId"),
-            "name": brief(row.get("name") or ""), "cwd": str(root),
-        }))
-    return sessions
-
-
-def repo_sessions(sessions, roots, detail):
-    if isinstance(sessions, dict) and "error" in sessions:
-        return sessions
-    current, finished = [], []
-    seen = set()
-    for session_root, row in sessions:
-        if not any(session_root == root or session_root.is_relative_to(root) for root in roots):
-            continue
-        key = (row["kind"], row.get("id", row.get("pid")), row.get("sessionId"))
-        if key in seen:
-            continue
-        seen.add(key)
-        done = row.get("state") in ("done", "completed", "failed", "stopped", "cancelled", "error")
-        (finished if done else current).append(row)
-
-    def recent(rows, count):
-        return sorted(rows, key=lambda row: (-row["startedAt"], str(row["sessionId"])))[:count]
-
-    return {"current": len(current), "finished": len(finished),
-            "items": recent(current, 10 if detail else 3) + recent(finished, 3 if detail else 0)}
-
-
-def repo(hub, name=None):
-    rows, warnings = registered_repos(hub)
-    detail = name is not None
-    if detail:
-        rows = [row for row in rows if row[0].casefold() == name.strip().casefold()]
-        if not rows:
-            raise ValueError(f"No repo matches {name!r}. {RECHECK}")
-    names = set()
-    for label, _, _ in rows:
-        if label.casefold() in names:
-            raise ValueError(f"Ambiguous repo name {label!r}. {RECHECK}")
-        names.add(label.casefold())
-
-    repos = []
-    sessions = None
-    for label, location, purpose in rows:
-        item = {"name": label, "purpose": brief(purpose), "path": location}
-        repos.append(item)
-        try:
-            path = (hub / location).resolve()
-            if not location or not path.is_dir():
-                raise ValueError(f"Missing or inaccessible path {location!r}")
-        except (OSError, ValueError, RuntimeError) as exc:
-            item["error"] = brief(exc)
-            continue
-        item["path"] = str(path)
-        if sessions is None:
-            sessions = source(claude_sessions, hub)
-        item["git"] = source(repo_git, path, detail)
-        trees = item["git"].pop("roots", [])
-        item["sessions"] = repo_sessions(sessions, [path, *trees], detail)
-        item["beads"] = source(repo_beads, path, hub, detail)
-    return {"repos": repos, "warnings": warnings}
-
-
-def format_repo_md(data):
-    sections = list(data["warnings"])
-
-    def branch(tree):
-        if "error" in tree:
-            return tree["error"]
-        label = tree["branch"]
-        if tree["head"] == "(initial)":
-            label += " (unborn)"
-        elif label == "(detached)":
-            label += " " + tree["head"][:8]
-        return f"{label} · {'dirty' if tree['dirty'] else 'clean'}"
-
-    for item in data["repos"]:
-        lines = [f"### {brief(item['name'])} — {item['purpose']}"]
-        if "error" in item:
-            sections.append("\n".join(lines + [item["error"]]))
-            continue
-        git, sessions, beads = item["git"], item["sessions"], item["beads"]
-        lines.append(f"- Git — {brief(branch(git))}")
-        if "error" not in git:
-            for tree in git["worktrees"]:
-                lines.append(f"  - {brief(tree['path'])} — {brief(branch(tree))}")
-            extra = git["worktree_count"] - len(git["worktrees"])
-            if extra:
-                lines.append(f"  - {extra} more worktrees")
-            lines.extend(f"  - {commit}" for commit in git["commits"])
-        if "error" in sessions:
-            lines.append(f"- Claude — {sessions['error']}")
-        else:
-            lines.append(f"- Claude — {sessions['current']} current, {sessions['finished']} finished")
-            for row in sessions["items"]:
-                who = row["id"] if "id" in row else f"PID {row['pid']}"
-                state = row.get("state") or row.get("status")
-                lines.append(f"  - {brief(who)} · {brief(state)} · {row['name']}")
-        if beads.get("present"):
-            lines.append(f"- Beads — {beads['open']} open, {beads['ready']} ready")
-            lines.extend(f"  - {title}" for title in beads["titles"])
-        else:
-            lines.append(f"- Beads — {beads.get('error', 'no store')}")
-        sections.append("\n".join(lines))
-    return "\n\n".join(sections)
+    """Every Claude Code session on this machine by session ID."""
+    result = run(hub, "claude", "agents", "--json", "--all", timeout=TOOL_TIMEOUT)
+    if result.returncode:
+        raise ValueError(result.stderr.strip() or f"claude agents exited {result.returncode}")
+    return {
+        row["sessionId"]: {
+            "state": row.get("state") or row.get("status"), "waitingFor": row.get("waitingFor"),
+            "id": row.get("id"), "name": row.get("name"), "cwd": row.get("cwd"), "kind": row.get("kind"),
+        }
+        for row in json_rows(result.stdout, "claude agents") if row.get("sessionId")
+    }
 
 
 def main():
@@ -1099,46 +1191,104 @@ def main():
     status_cmd.add_argument("--include-deferred", action="store_true")
     status_cmd.add_argument("--markdown", action="store_true")
     status_cmd.add_argument("--ids", action="store_true")
+    status_cmd.add_argument("--backlog", action="store_true", help="show the backlog instead")
     show_cmd = commands.add_parser("show")
     show_cmd.add_argument("target")
     show_cmd.add_argument("--markdown", action="store_true")
     show_cmd.add_argument("--ids", action="store_true")
-    repo_cmd = commands.add_parser("repo")
-    repo_cmd.add_argument("name", nargs="?")
-    repo_cmd.add_argument("--hub", type=Path, default=argparse.SUPPRESS)
-    repo_cmd.add_argument("--markdown", action="store_true")
+    show_cmd.add_argument("--earlier", action="store_true", help="show the longer text it had before it was shortened")
     commands.add_parser("check")
-    actions = commands.add_parser("scan").add_subparsers(dest="action", required=True)
-    for action in ("begin", "done"):
-        actions.add_parser(action).add_argument("channel")
-    actions.add_parser("show")
+    shorten_cmd = commands.add_parser("shorten", help="replace a task's text and keep the old one in its history")
+    shorten_cmd.add_argument("target")
+    shorten_cmd.add_argument("--description")
+    shorten_cmd.add_argument("--notes", help="empty to clear them")
+    work_cmd = commands.add_parser("work", help="start an agent on a task in a repo")
+    work_cmd.add_argument("target")
+    work_cmd.add_argument("--repo")
+    work_cmd.add_argument("--words", default="", help="what the user asked for, in their words")
+    work_cmd.add_argument("--again", action="store_true", help="start another even though one is open")
+    move_cmd = commands.add_parser("move", help="fold the open beads of connected repos into the hub")
+    move_cmd.add_argument("--apply", action="store_true", help="move them, once the user has agreed to the list")
+    for flag, text in (("--skip", "leave these repo beads where they are"), ("--backlog", "move these to the backlog"),
+                       ("--tasks", "move these as tasks, not backlog")):
+        move_cmd.add_argument(flag, nargs="*", default=[], metavar="ID", help=text)
+    page_cmd = commands.add_parser("page", help="write the overview page")
+    page_cmd.add_argument("--open", action="store_true", help="and open it in the browser")
+    commands.add_parser("install", help="install the personal skill that repo sessions use")
+    listed = commands.add_parser("findings", help="list what still needs the user's answer")
+    listed.add_argument("--settled", action="store_true", help="list what was filed or answered lately, to undo one")
+    settle_cmd = commands.add_parser("settle", help="carry out the user's answer to a finding")
+    settle_cmd.add_argument("finding")
+    answer = settle_cmd.add_mutually_exclusive_group(required=True)
+    answer.add_argument("--task", help="add it to this task or wait as news")
+    answer.add_argument("--new", help="create a task with this title")
+    answer.add_argument("--close", help="close its task or wait with this outcome")
+    answer.add_argument("--done", action="store_true", help="the user is handling it now")
+    answer.add_argument("--drop", action="store_true", help="the user doesn't want it")
+    settle_cmd.add_argument("--label", choices=["reply", "watch"], help="with --new")
+    settle_cmd.add_argument("--parent", help="with --new")
+    commands.add_parser("undo", help="reverse what a finding changed").add_argument("finding")
     args = parser.parse_args()
     hub = args.hub.resolve()
     state = hub / ".standup"
     if not (hub / ".beads").is_dir() or not (state / "hub.json").is_file():
         parser.error(f"{hub} is not a Standup hub")
+    # Windows pipes default to a legacy code page.
+    sys.stdout.reconfigure(encoding="utf-8")
+    sys.stderr.reconfigure(encoding="utf-8")
     try:
         if args.command == "status":
             data = status(hub, args.include_deferred)
+            data["overview"] = overview(data)
             if args.markdown:
-                print(format_status_md(data, show_ids=args.ids))
+                view = format_backlog_md if args.backlog else format_status_md
+                print(view(data, show_ids=args.ids))
                 return
         elif args.command == "show":
             data = show(hub, args.target)
+            if args.earlier:
+                texts = [e for e in data["task"].get("comments", []) if e["kind"] == "earlier"]
+                print("\n\n".join(f"**{_fmt_date(e['created_at'])}**\n{e['text']}" for e in texts) or "No earlier text.")
+                return
             if args.markdown:
                 print(format_show_md(data, show_ids=args.ids))
                 return
-        elif args.command == "repo":
-            data = repo(hub, args.name)
-            if args.markdown:
-                sys.stdout.reconfigure(encoding="utf-8")
-                print(format_repo_md(data))
-                return
         elif args.command == "check":
             data = check(hub)
+        elif args.command == "shorten":
+            data = shorten(hub, args.target, args.description, args.notes)
+        elif args.command == "move":
+            import move
+
+            choices = {"skip": args.skip, "backlog": args.backlog, "tasks": args.tasks}
+            data = (move.apply if args.apply else move.plan)(hub, **choices)
+        elif args.command == "page":
+            import page
+
+            path = page.write(hub)
+            if args.open:
+                import webbrowser
+
+                webbrowser.open(path.as_uri())
+            data = {"page": str(path)}
+        elif args.command in ("work", "install"):
+            import work
+
+            if args.command == "install":
+                data = work.install(hub)
+            else:
+                data = work.start(hub, args.target, args.repo, args.words, args.again)
         else:
-            data = scan(state, args.action, getattr(args, "channel", None))
-    except (OSError, ValueError, KeyError, TypeError) as exc:
+            import findings
+
+            if args.command == "findings":
+                data = findings.settled(hub) if args.settled else findings.waiting(hub)
+            elif args.command == "undo":
+                data = findings.undo(hub, args.finding)
+            else:
+                options = {k: getattr(args, k) for k in ("task", "new", "close", "done", "drop", "label", "parent")}
+                data = findings.settle(hub, args.finding, **options)
+    except (OSError, ValueError, KeyError, TypeError, subprocess.TimeoutExpired) as exc:
         sys.exit(f"standup {args.command} failed: {exc}")
     print(json.dumps(data, separators=(",", ":")))
 

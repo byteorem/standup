@@ -13,6 +13,6 @@ A migration that stopped early starts here again. Inspect what was already appli
 3. **Open tasks, one piece of work at a time.** Take each bigger piece of work, or group of related tasks, as one chunk, and split a group that is too long to read. Something stuck on a thing outside the user's control becomes a task and a wait, and the ID of anything outside the hub becomes a reference. Leave closed tasks as they are. Keep the store's ID prefix, because other places may mention those IDs. Leave alone anything the guide has no place for, and list it at the end.
 4. **Old skills and scripts.** For each one that the guide or the `scan` skill replaces, or that contradicts the guide, say why and delete it once the user approves. Keep the ones that still fit.
 5. **A remote.** The hub's tasks stay on this machine. Name any git or Dolt remote, say why a hub has none, and remove it if the user agrees (`git remote remove <name>`, `bd dolt remote remove <name>`). Removing it unlinks this folder and leaves the remote itself untouched. If the user keeps it, carry on and list it at the end.
-6. **Channels and repos.** Do "Channels and repos". In "Bring in existing tasks", offer only the part about repos.
+6. **Channels and repos.** Do "Channels and repos". Leave repo tasks for "Fold in repo tasks" at the end.
 7. **`CLAUDE.md`.** Show which of the old lines would become conventions and which the guide replaces, including the workflow text Beads wrote for a code project. Once approved, write the file as in "Write `CLAUDE.md`", with the kept lines under Conventions, and delete the replaced lines.
-8. **Finish.** Do "Mark the hub", then "Finish".
+8. **Finish.** Do "Mark the hub", "Fold in repo tasks" and "Repo sessions", then "Finish".

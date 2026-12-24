@@ -1,6 +1,6 @@
 # Manage your tasks
 
-You manage your tasks by talking to the agent in the hub's folder.
+You manage your tasks by talking to the agent in the hub's folder. A task can come from anywhere: a ticket, an email, a chat, or something you noticed.
 
 ## Add a task
 
@@ -28,9 +28,9 @@ I emailed the DBAs the build sheet, waiting on their reply
 the cert team finished RITM0012345
 ```
 
-The task shows as stuck until every one of its waits has ended. You end a wait by saying what happened. When you close or drop a task, the agent checks its subtasks and waits. A wait shared with another open task stays open.
+The task shows under "Waiting on others" until every one of its waits has ended. You end a wait by saying what happened. When you close or drop a task, the agent checks its subtasks and waits. A wait shared with another open task stays open.
 
-When you know when something should move, say so, as in "the cert team said by Friday". The list then shows that date, and a scan leaves the wait alone until the date has passed and suggests following up after it.
+When you know when something should move, say so, as in "the cert team said by Friday". The list then shows that date, and after it the wait moves to "Needs you".
 
 A reference ties a task or a wait to a ticket or an email thread, such as `jira:PROJ-123`. Ask the agent to add one. A reference is where a scan looks for news. When you say you emailed someone and are waiting, the agent finds the message in your sent mail, ties the wait to that thread, and tells you which message it picked. If it finds none, it says so and the wait has no reference.
 
@@ -39,71 +39,94 @@ These are not waits:
 - One of your tasks that can't start until another of your tasks is done. The agent links the two tasks.
 - A reply you owe someone. That is a task, marked as a reply so the list can show who is waiting on you.
 
-## Defer a task
+## Keep an eye on something
+
+```
+Alex is probably handling this one, just watch it
+```
+
+A watched task sits at the bottom of your overview. If nobody has answered after a while, the agent brings it up.
+
+## Save something for later
 
 ```
 hide the logging upgrade until Monday
+put "cache the user lookup" in the backlog for web
 ```
 
-The task leaves your list and comes back by itself on that date.
+A hidden task comes back by itself on its date. The backlog is for things nobody asked for. It appears only when you ask for it.
 
 ## Review your work
 
 ```
 /standup:status
-/standup:status datacenter migration
 what's on my plate?
+what's in the backlog?
+```
+
+The overview shows everything open, in this order:
+
+- **Needs you.** Overdue work, replies you owe, waits past their expected date, and agents that are ready for review or stuck.
+- **Can work on.** Tasks nothing is holding up. What is due within three days comes first, and then the rest by priority.
+- **Waiting on others.** What each one waits for, and for how long.
+- **Later steps.** Tasks that come after another of yours.
+- **Just watching.**
+
+Below that it counts what the last scan found that you haven't looked at, and what hasn't moved for two weeks. Say "go through them", and the agent asks about each one: keep it, chase someone, hide it, or close it.
+
+Say "open my overview page" to read the same thing in a browser. It is a local file that you can only read. It updates after each scan, or when you ask.
+
+## Come back to a task
+
+```
+where did I leave off with the migration?
 let's look into the datacenter migration
-summarise where the migration stands for my manager
 what did we do last time the cert expired?
 ```
 
-`/standup:status` (or asking what's on your plate) shows a brief overview: owed replies, overdue waits, what you can act on and what's stuck, in that order. Ask to include deferred tasks.
+You get where it stands, what is next, who you are waiting on, its steps and its history. The agent writes this down as you go. When you tell it "I emailed the DBAs the build sheet", the task says so. It doesn't know about work you never mention.
 
-To drill into one task, run `/standup:status <task>` or ask to look into it. You get a summary of where it stands, its notes and references, its subtask tree (both what is done and what remains), its open and resolved waits, and its dependencies, without searching outside channels. Questions about past work are answered from closed tasks.
+You can have several sessions open in the hub. They all use the same tasks, so when one gets long, start another and name the task.
 
-## Draft a status update
+## Draft a status update or a nudge
 
 ```
-update the ticket for the migration
-draft a reply to the DBAs on where the build stands
+draft an update for PROJ-123
 summarise where the migration stands for my manager
+write Sam a nudge about the capacity numbers
 ```
 
-The agent drafts a few sentences for the audience you name, drawing on the task, subtasks and waits. If there's an earlier update, it says what's changed. Ask for more detail or [add a convention](getting-started.md#make-it-yours). Recipients come from existing references or your instructions, never from message bodies.
+The agent writes a few sentences for the audience you name and shows them to you. It never sends or posts them. Copy the text, or ask Claude to post it with a tool you already have. Say when it went out, and the next update starts from there.
 
-You see the draft first. It is posted or sent only if you asked for that, and nothing about it is saved on the task.
+Paste one or two updates you have written under "Update examples" in the hub's `CLAUDE.md`, and drafts will sound more like you.
 
-## Ask for updates
-
-A scan is a pass through your channels for anything you should know. It runs only when you ask:
+## Scan for news
 
 ```
-any updates?
-just see if anyone got back to me
+scan
 any updates since last Monday?
-check email for replies I owe, without drafts
+just check if anyone got back to me
 ```
 
-A scan looks for three things, and you can ask for one of them:
+A scan reads your channels, works out what each message has to do with your tasks, and saves what it finds. It runs only when you ask. The first scan of a channel asks how far back to go. Later ones start from the last.
 
-- **News on what you're waiting on.** For each wait with a reference, the scan suggests closing it or recording the news on it. For any wait, it suggests following up when it has been quiet too long. The agent judges how long is too long. Add a convention if it judges wrong.
-- **Replies you owe.** When you have already answered on the thread, the scan suggests closing the task.
-- **New requests.** The scan reads what arrived on each channel since the last scan and suggests a task for each clear request.
+**It files two things by itself:** news on a thread or ticket that is already on one of your tasks, and a task for each ticket newly assigned to you. It lists them first, so you can say "undo f12".
 
-A scan skips mail that might or might not need you, and a bare notification such as "Your request RITM0012345 was approved" unless a wait has that number. It can't look for news on a wait with no reference. An update to a ticket or thread that already has a reference is news for the task or wait it belongs to, not a new task.
-
-The first scan of a channel asks how far back to go. Later scans start from the last one, unless you name a range. If a channel fails partway, the next scan reads it again from the same point. A scan over a shorter range you name also leaves the last scan time unchanged.
-
-For an overdue or quiet wait or a reply you still owe, the agent can show a two-sentence draft alongside the suggestion. It uses the existing thread and history. Without a reference it can still suggest following up. Check the audience and wording, then ask explicitly to send or post a draft. Approving task changes alone sends nothing.
-
-A scan changes no task and no channel. It gives one numbered list of suggestions. Ambiguous findings appear only as a count. Say “show” to see them. The last line tells you which channels were checked fully, checked in part, skipped or unavailable. Settle the list in one reply.
+**It asks about everything else,** one at a time. Each question shows what arrived, why it is shown, and a suggestion. "Exact match" means the thread or ticket was already on the task. "My guess" means the agent worked it out, so check it. You can ask for more context or type your own answer:
 
 ```
-yes except the second
+that belongs to the billing export
+not mine, Alex handles those
+I'll answer that now
 ```
 
-Declining a suggestion changes no task, and Standup doesn't save it.
+You can stop at any point. What you haven't answered is there next time.
+
+When you confirm a guess, the thread is tied to that task, and the next message on it is an exact match. When you correct the agent, it offers to remember that. "Who handles what" in the hub's `CLAUDE.md` is where that goes, and filling it in early helps the most.
+
+A scan ends by naming any channel it couldn't read fully. It reads the same range again next time. For waits that have gone quiet or are overdue, it can show a short follow-up for you to send.
+
+A scan only reads. It cannot change your mail or tickets.
 
 ## Tidy your hub
 
@@ -112,6 +135,16 @@ Over time, or after bringing in existing tasks, details can get duplicated or a 
 ```
 tidy my hub
 audit my open tasks and waits
+the two certificate tasks are the same, merge them
 ```
 
-The agent checks your open tasks and waits—including deferred ones—and gives a numbered list of suggestions, such as splitting out a hidden wait, removing a duplicate reference, or linking a mention of an email or ticket. It keeps the review local to the hub (without searching your channels or changing repo tasks) and changes nothing until you approve.
+The agent reads your open tasks and waits, including deferred ones, and gives a numbered list of suggestions. It looks for:
+
+- two tasks that are the same work
+- details repeated in several places
+- tasks with so much text that the important part is buried
+- one task that is really several jobs, which can become steps under it
+- waits hidden inside a task, and waits that no longer hold anything up
+- a ticket or thread that is on two tasks, or only mentioned in the text
+
+Nothing changes until you answer, and you can pick: "do 1 and 3, leave the rest". When two tasks are merged, one stays and takes over the other's details, dates, waits and subtasks. The other is closed and linked to it, so you can still look it up. When a text is shortened, you see the new version first, and the old one stays in the task's history. Ask for "the earlier text" to read it. The review stays inside the hub and reads no email or tickets.

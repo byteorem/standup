@@ -1,29 +1,31 @@
 ---
 name: status
-description: Use in a Standup hub to show where work stands (what's on my plate, list tasks, overview) or to drill down into one task's full tree, waits, dependencies and history. Stays local to the hub; use scan for outside channel updates and tidy for hub cleanup.
+description: Use in a Standup hub to show where work stands (what's on my plate, what needs me, what are my agents doing, the backlog), or to come back to one task (where did I leave off, let's look at the migration). Stays local to the hub. Use scan for news from email and tickets.
 argument-hint: "[task]"
 ---
 
 # Status
 
-Read-only view of the hub. Change no tasks and do not search outside channels or repos unless the user asks.
+This only reads. Do not search channels.
 
-## Overview (no task named)
+## Overview
 
 ```bash
 uv run --script "${CLAUDE_PLUGIN_ROOT}/scripts/standup.py" status --markdown
 ```
 
-Add `--include-deferred` when the user asks for deferred tasks, or `--ids` when they ask for task IDs. Show the rendered output directly, adapting only if the user or `CLAUDE.md` Conventions ask for a different view.
+Show the output as it is, unless the user or `CLAUDE.md` asks for another view. Then add one or two sentences on what looks most pressing and why, from priority, dates, and who is waiting. Add `--ids` when you need the IDs to act, `--include-deferred` for hidden tasks, and `--backlog` for the backlog.
 
-## Task drill-down (a task or wait is named or implied)
+- **Things from the last scan to look at:** offer to go through them, and follow the review steps of the `scan` skill.
+- **Items with no movement:** offer to go through them. Take one at a time, the way a project manager would: say what it is and how long it has been quiet, and ask whether to keep it, chase someone, hide it until a date, or close it. `overview.stale` in the output without `--markdown` lists them. Skip the ones whose silence makes sense.
+- **An agent waiting for an answer:** the user answers in its own session, from agent view or with `claude attach`.
 
-The user will rarely give an exact title or ID—they may refer to a task loosely or from context (e.g. "the DC move", "that DBA thing", "the second one"). Use conversation context—or check `standup.py status` / `bd list --all --limit 0` if you haven't seen the tasks yet—to judge which task they mean. Ask only if it's genuinely ambiguous.
+## One task
 
-Once you know the target, fetch its tree and details:
+People rarely give the exact title. Work out which task they mean from the conversation or the overview, and ask only when it is unclear.
 
 ```bash
-uv run --script "${CLAUDE_PLUGIN_ROOT}/scripts/standup.py" show "<id or exact title>" --markdown
+uv run --script "${CLAUDE_PLUGIN_ROOT}/scripts/standup.py" show "<ID or title>" --markdown
 ```
 
-Add `--ids` if the user asks for IDs. Lead with a brief 1–2 sentence summary of where the task stands and what's next, then show the rendered tree and details.
+Lead with one or two sentences on where it stands and what is next. Then show what the output adds to that, such as the steps, the waits and the history. Leave out what you just said, and the heading when it only names the task they asked about. "Earlier text" in the history is the longer version from before the task was shortened. Read it with `show "<ID>" --earlier` when they ask for a detail that isn't in the rest.

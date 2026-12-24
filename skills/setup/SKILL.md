@@ -10,8 +10,9 @@ This skill creates a hub in the current folder from the files in `assets/`, whic
 
 Work out which case this is:
 
-- **Already a hub** (the folder has `.beads/` and `.standup/hub.json`): offer to add or re-check channels and repos with `/standup:add-channel`, then stop.
-- **A hub from an older Standup** (`.beads/` and `STANDUP.md`, no `.standup/hub.json`): do "Update an older hub", then treat it as already a hub.
+- **A hub from Standup 2** (`.beads/` and a `.standup/hub.json` whose `layout` is below 3): do "Finish the update from version 2", then stop.
+- **Already a hub** (the same with `layout` 3): offer to add or re-check channels and repos with `/standup:add-channel`, then stop.
+- **A hub from an older Standup** (`.beads/` and `STANDUP.md`, no `.standup/hub.json`): do "Update an older hub", then treat it as a hub from Standup 2.
 - **A Beads store with neither**: read `references/migration.md` before changing anything.
 - **Empty**, or holding only Claude Code settings: go through every section from "Create the store" to "Finish" in order.
 - **Anything else**: tell the user what's in the folder and ask whether to make it a hub before going on.
@@ -55,18 +56,45 @@ Confirm with `bd backup status`.
 
 ## Bring in existing tasks
 
-Offer this once, now. Ask whether the user kept tasks somewhere before this hub, and whether to bring in open tasks from the repos just listed. In both cases show a proposal first and create only what the user picks.
+Offer this once, now. Ask whether the user kept tasks somewhere before this hub, and whether to bring in open tasks from the repos just listed. Show a proposal first and create only what the user picks.
 
 - **From an earlier place**, done first: work out how it stores tasks, read it without changing it, and propose what to bring over. Something that was stuck comes over as a task and a wait.
-- **From the repos**: read open tasks in each connected Beads repo, leave out any the hub already references, and group the rest by the outcome they serve, under the tasks brought over above where they belong. Each group picked becomes a hub task with one wait per repo task. Leave the repo tasks unchanged.
+- **From the repos**: that comes after the hub is marked, in "Fold in repo tasks".
 
 ## Mark the hub
 
 Copy `assets/hub.json` to `.standup/hub.json`. It marks the folder as a finished hub, so write it after everything above. A setup that stops before it is picked up again as unfinished.
 
+## Fold in repo tasks
+
+The hub keeps one task for each piece of work, wherever the work happens. This moves the open tasks of every connected repo that has a Beads store into the hub.
+
+```bash
+uv run --script "${CLAUDE_PLUGIN_ROOT}/scripts/standup.py" move
+```
+
+That only lists. Show the user one table for each repo, in words: what joins a task they already have, what becomes a new task or a step under another, and what goes to the backlog. Point out anything in progress, because a session may still be working from it. Ask once whether to move them. They can change it with `--skip`, `--backlog` and `--tasks`, each followed by repo task IDs.
+
+After the yes, run it with the same options and `--apply`. It backs up every store first, moves the details, and closes each repo task with the ID of its hub task. If it stops partway, run it again. Report what moved, anything under `problems`, and where the backup is. The repo's store stays until the user removes it.
+
+## Repo sessions
+
+Explain that Standup can hand tasks to Claude Code sessions in the user's repos, and that this needs one personal skill, `standup-task`, in their home folder. If they agree, run `standup.py install` the same way.
+
 ## Finish
 
-Say what was created. List each check that failed, and say whether fixing access is enough or the channel's file still needs a tool or a search filled in. Tell the user to start a new Claude Code session in this folder, which loads the guide, and point them at the Conventions section of `CLAUDE.md` and the last section of each channel file as the places to make the hub theirs.
+Say what was created. List each check that failed, and say whether fixing access is enough or the channel's file still needs a tool or a search filled in. Tell the user to start a new Claude Code session in this folder, which loads the guide. Point them at "Who handles what" and Conventions in `CLAUDE.md`, and at the last section of each channel file, as the places to make the hub theirs. "Who handles what" does the most for scans, so offer to fill it in together now.
+
+## Finish the update from version 2
+
+Tasks, waits and scan times stay as they are. Go through these in order, and skip what is already done.
+
+1. For each file in `channels/` except `repos.md`, add the access list with `/standup:add-channel`. A scan skips a channel until it has one.
+2. Do "Fold in repo tasks", if a connected repo has a Beads store.
+3. Do "Repo sessions".
+4. Add the "Who handles what" and "Update examples" sections of `assets/CLAUDE.md` to the hub's `CLAUDE.md`, above its Conventions, and offer to fill in the first.
+5. If `.standup/dashboard.json` exists, say that the Obsidian dashboard is gone and an overview page replaces it. The vault it names is the user's to delete.
+6. Copy `assets/hub.json` to `.standup/hub.json`.
 
 ## Update an older hub
 
@@ -75,4 +103,4 @@ An older Standup copied the guide, the `scan` skill, and the scan timer into the
 1. Delete `STANDUP.md`, `.claude/skills/scan/`, and `scripts/scan_timer.py`, and any folder that leaves empty.
 2. In `CLAUDE.md`, replace the line `@STANDUP.md` with the first line of `assets/CLAUDE.md`. Leave the rest of the file alone.
 3. Copy `assets/PRIME.md` to `.beads/PRIME.md`.
-4. Copy `assets/hub.json` to `.standup/hub.json`.
+4. Do "Finish the update from version 2".
